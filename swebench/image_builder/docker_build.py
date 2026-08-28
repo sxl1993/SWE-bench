@@ -133,7 +133,7 @@ def build_instance_images(
         for spec in image_specs:
             remove_image(client, spec.name, "quiet")
     successful, failed = list(), list()
-    payloads = [(spec, client, None, False, dry_run) for spec in image_specs]
+    payloads = [(spec, client, None, force_rebuild, dry_run) for spec in image_specs]
     successful, failed = run_threadpool(build_instance_image, payloads, max_workers)
     if len(failed) == 0:
         print("All instance images built successfully.")

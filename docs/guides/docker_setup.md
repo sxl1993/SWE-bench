@@ -71,6 +71,145 @@ The SWE-bench evaluation harness builds Docker images in three layers:
 
 These images require significant disk space, so it's important to understand how to manage them.
 
+### Building an ARCA Base Image
+
+The ARCA `base` stage starts from the raw AlmaLinux image and adds the shared
+runtime components used by later stages: Claude Code, Miniconda, and the common
+system packages. The builder deduplicates the base stage, so one base image is
+produced even though the bundled environment resources are used to derive the
+specifications.
+
+The Claude binary must be a standalone executable with the expected version, not
+an npm launcher. The Miniconda installer must also be a local regular file. Set
+`MINICONDA_INSTALLER` to the actual installer path on the build host before
+running the command:
+
+```bash
+cd /personal/muchen/github/SWE-bench
+
+export MINICONDA_INSTALLER=/path/to/Miniconda3-py311_23.11.0-2-Linux-x86_64.sh
+
+python -m swebench.image_builder.prepare_images \
+    --max_workers 1 \
+    --force_rebuild true \
+    --namespace asr.antgroup-inc.cn/arcaslimeagentrl \
+    --tag latest \
+    --dry_run false \
+    --dockerfile_repo /personal/muchen/github/SWE-bench \
+    --arca_base_image asr.antgroup-inc.cn/arca-default/linux_almalinux:1.0.0 \
+    --stage base \
+    --claude_binary /home/admin/model-csi/docker-data/base-assets/claude-2.1.220 \
+    --miniconda_installer "$MINICONDA_INSTALLER"
+```
+
+The resulting image is expected to use the `sweb.base.python.amd64.<digest>:latest`
+naming scheme, for example:
+
+```text
+asr.antgroup-inc.cn/arcaslimeagentrl/sweb.base.python.amd64.0e26acbfecbc:latest
+```
+
+The base build writes its context and log under
+`logs/image_builder/three-stage/base/`. Before starting a rebuild, verify that
+both input files exist and that the Claude binary reports the expected version.
+
+### Building an ARCA Environment Image
+
+The ARCA `env` stage must reuse an already-built base image. It first builds a shared
+Conda metadata prewarm image and then builds the environment images from the
+`environment.yml` resources bundled under `swebench/resources/swebench-og`.
+
+The raw ARCA image is still passed through `--arca_base_image` because it is part of
+the image specification. The actual parent for the `env` stage is selected by
+`--base_image_override`; omitting it is an error.
+
+Use the following command after the base image has been built and is available to
+Docker Buildx:
+
+```bash
+cd /personal/muchen/github/SWE-bench
+
+python -m swebench.image_builder.prepare_images \
+    --max_workers 8 \
+    --force_rebuild false \
+    --namespace asr.antgroup-inc.cn/arcaslimeagentrl \
+    --tag latest \
+    --dry_run false \
+    --dockerfile_repo /personal/muchen/github/SWE-bench \
+    --arca_base_image asr.antgroup-inc.cn/arca-default/linux_almalinux:1.0.0 \
+    --stage env \
+    --base_image_override asr.antgroup-inc.cn/arcaslimeagentrl/sweb.base.python.amd64.0e26acbfecbc:latest
+```
+
+The command builds the shared metadata image first, followed by the missing
+environment images. Build contexts and logs are written under
+`logs/image_builder/three-stage/`, including the prewarm log at
+`conda-metadata-prewarm-<digest>/build.log` and per-environment `build.log` files.
+
+To inspect the generated plan without starting Docker builds, change
+`--dry_run false` to `--dry_run true`. A dry run still requires the same
+`--base_image_override`, because the parent image determines the environment image
+names and the metadata prewarm image name.
+
+The stage dispatch is implemented in `swebench/image_builder/prepare_images.py`;
+the dependency ordering, metadata prewarm, and per-stage Buildx invocations are
+implemented in `swebench/image_builder/three_stage.py`.
+
+### Rebuilding an ARCA Instance Image
+
+The `instance` stage does not build base or environment images. It requires an
+existing base image (through `--base_image_override`), the corresponding env
+image to be available to Docker Buildx, and a bare Git repository mirror for the
+target repository. To rebuild the `sympy__sympy-24661` instance image on the
+AIStudio workflow, run:
+
+```bash
+cd /personal/muchen/github/SWE-bench
+
+python -m swebench.image_builder.prepare_images \
+    --dataset_name /personal/muchen/code_agent_data/SWE-bench_Verified/data/test-00000-of-00001.parquet \
+    --split test \
+    --instance_ids sympy__sympy-24661 \
+    --max_workers 1 \
+    --force_rebuild true \
+    --namespace asr.antgroup-inc.cn/arcaslimeagentrl \
+    --tag latest \
+    --instance_tag latest \
+    --dry_run false \
+    --dockerfile_repo /personal/muchen/github/SWE-bench \
+    --arca_base_image asr.antgroup-inc.cn/arca-default/linux_almalinux:1.0.0 \
+    --stage instance \
+    --repo_mirror_root /home/admin/model-csi/docker-data/git-cache \
+    --base_image_override asr.antgroup-inc.cn/arcaslimeagentrl/sweb.base.python.amd64.0e26acbfecbc:latest
+```
+
+The rebuilt image is loaded with the tag:
+
+```text
+asr.antgroup-inc.cn/arcaslimeagentrl/sweb.instance:sympy__sympy-24661-claude-code-2.1.220-latest
+```
+
+To build all 500 Verified instance images with the batch runner:
+
+```bash
+cd /personal/muchen/github/SWE-bench
+
+python scripts/build_instance_batch.py \
+    --dataset /personal/muchen/code_agent_data/SWE-bench_Verified/data/test-00000-of-00001.parquet \
+    --start 0 \
+    --count 500 \
+    --workers 16 \
+    --build-root /tmp/swebench-instance-batch-500-20260817 \
+    --git-cache /home/admin/model-csi/docker-data/git-cache \
+    --namespace asr.antgroup-inc.cn/arcaslimeagentrl \
+    --instance-tag v1 \
+    --arca-base-image asr.antgroup-inc.cn/arca-default/linux_almalinux:1.0.0 \
+    --base-image-override asr.antgroup-inc.cn/arcaslimeagentrl/sweb.base.python.amd64.0e26acbfecbc:latest \
+    --push
+```
+
+The batch runner writes `status.jsonl`, per-instance `build.log` files, `summary.json`, and `batch.exit` under `--build-root`. With `--push`, it pushes successfully built images to the registry using the same `v1` tags and retries failed pushes. Without `--push`, it only builds and loads images locally.
+
 ### Resource Management Commands
 
 Useful commands for managing Docker resources:
